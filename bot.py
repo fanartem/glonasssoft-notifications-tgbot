@@ -2,6 +2,7 @@ import asyncio
 import logging
 import httpx
 import json
+import html
 from os import getenv
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, types, F
@@ -128,37 +129,67 @@ async def get_user_info(headers, user_guid):
             
     return {"login": f"ID: {user_guid[:8]}...", "name": "", "phone": ""}
 
-async def send_audit_log(action: str, v_name: str, notif_name: str, user_guid: str, headers: dict):
+def format_telegram_user(tg_user: types.User | None) -> str:
+    """Формирует строку с Telegram-пользователем, который нажал кнопку"""
+    if not tg_user:
+        return "Неизвестно"
+
+    full_name = html.escape(tg_user.full_name or "Без имени")
+
+    if tg_user.username:
+        username = f"@{html.escape(tg_user.username)}"
+    else:
+        username = f'<a href="tg://user?id={tg_user.id}">{full_name}</a>'
+
+    return f"{username} | ID: <code>{tg_user.id}</code>"
+
+
+async def send_audit_log(
+    action: str,
+    v_name: str,
+    notif_name: str,
+    user_guid: str,
+    headers: dict,
+    tg_user: types.User | None = None
+):
     """Формирует и отправляет лог в админскую группу"""
     if not ADMIN_CHAT_ID:
         logging.warning("ADMIN_CHAT_ID не задан в .env, лог не отправлен.")
         return
 
     user_data = await get_user_info(headers, user_guid)
-    
+
     tz_almaty = timezone(timedelta(hours=5))
     time_now = datetime.now(tz_almaty).strftime("%d.%m.%Y %H:%M:%S")
-    
-    user_block = f"👤 <b>Логин:</b> {user_data['login']}\n"
+
+    tg_actor = format_telegram_user(tg_user)
+
+    user_block = (
+        f"👤 <b>ГЛОНАСС аккаунт:</b>\n"
+        f"   <b>Логин:</b> {html.escape(user_data['login'])}\n"
+    )
     if user_data['name']:
-        user_block += f"   <b>ФИО:</b> {user_data['name']}\n"
+        user_block += f"   <b>ФИО:</b> {html.escape(user_data['name'])}\n"
     if user_data['phone']:
-        user_block += f"   <b>Телефон:</b> {user_data['phone']}\n"
-    
+        user_block += f"   <b>Телефон:</b> {html.escape(user_data['phone'])}\n"
+
+    user_block += f"📱 <b>Telegram:</b> {tg_actor}\n"
+
     # итоговый текст сообщения
     text = (
         f"📝 <b>АУДИТ | Действие с уведомлением</b>\n\n"
         f"{user_block}"
-        f"🚘 <b>Объект:</b> {v_name}\n"
-        f"⚡️ <b>Действие:</b> {action}\n"
-        f"🔔 <b>Уведомление:</b> {notif_name}\n"
+        f"🚘 <b>Объект:</b> {html.escape(str(v_name))}\n"
+        f"⚡️ <b>Действие:</b> {html.escape(str(action))}\n"
+        f"🔔 <b>Уведомление:</b> {html.escape(str(notif_name))}\n"
         f"🕒 <b>Время:</b> {time_now}"
     )
-    
+
     try:
         await bot.send_message(chat_id=ADMIN_CHAT_ID, text=text, parse_mode="HTML")
     except Exception as e:
         logging.error(f"Ошибка отправки лога в Telegram: {e}")
+
 
 # --- ОБРАБОТЧИКИ АВТОРИЗАЦИИ ---
 
@@ -331,7 +362,7 @@ async def final_add_execution(callback: types.CallbackQuery, state: FSMContext):
                 
                 # Отправляем лог асинхронно, не задерживая ответ клиенту
                 asyncio.create_task(
-                    send_audit_log("➕ ДОБАВЛЕНИЕ", v_name, notif_data.get('name'), user_guid, headers)
+                    send_audit_log("➕ ДОБАВЛЕНИЕ", v_name, notif_data.get('name'), user_guid, headers, callback.from_user)
                 )
                 
                 await callback.message.edit_text(
@@ -453,7 +484,7 @@ async def process_delete(callback: types.CallbackQuery, state: FSMContext):
                     user_guid = state_data.get("logged_user_guid")
                     
                     asyncio.create_task(
-                        send_audit_log("➖ УДАЛЕНИЕ", v_name, notif_data.get('name'), user_guid, headers)
+                        send_audit_log("➖ УДАЛЕНИЕ", v_name, notif_data.get('name'), user_guid, headers, callback.from_user)
                     )
                     # -----------------------------------
                     await callback.answer("✅ Успешно удалено и продлено!", show_alert=True)
