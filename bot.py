@@ -3,6 +3,7 @@ import logging
 import httpx
 import json
 import html
+import secrets
 from os import getenv
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, types, F
@@ -28,6 +29,7 @@ class AuthStates(StatesGroup):
     authenticated = State()     # Состояние, когда пользователь вошел
     wait_vehicle_add = State()  # Ожидание номера для добавления
     wait_vehicle_del = State()  # Ожидание номера для удаления
+    choose_vehicle = State()
     confirm_add = State()       # Ожидание подтверждения рисков
 
 # --- API ФУНКЦИИ ---
@@ -36,7 +38,7 @@ async def get_headers(state: FSMContext):
     data = await state.get_data()
     return {"X-Auth": data.get("token"), "Content-Type": "application/json"}
 
-async def find_vehicle(headers, name):
+async def find_vehicles(headers, name):
     async with httpx.AsyncClient() as client:
         payload = {"name": name}
         try:
@@ -45,19 +47,25 @@ async def find_vehicle(headers, name):
             # Проверяем, что сервер вообще ответил успешно (код 200)
             if r.status_code != 200:
                 print(f"Ошибка сервера: {r.status_code}, Текст: {r.text}")
-                return None, None
+                return []
             
             # Проверяем, не пустой ли ответ
             if not r.text.strip():
                 print("Сервер прислал пустой ответ")
-                return None, None
+                return []
 
             res = r.json()
-            return (res[0].get("vehicleId"), res[0].get("name")) if res else (None, None)
+            if not isinstance(res, list):
+                return []
+            return [
+                {"vehicleId": item["vehicleId"], "name": str(item.get("name") or item["vehicleId"])}
+                for item in res
+                if isinstance(item, dict) and item.get("vehicleId") is not None
+            ]
             
         except Exception as e:
             print(f"Общая ошибка при поиске машины: {e}")
-            return None, None
+            return []
 
 async def find_notification_with_car(headers, vehicle_id):
     """Ищет уведомление (тип 0), где есть эта машина"""
@@ -235,6 +243,116 @@ async def process_password(message: types.Message, state: FSMContext):
 
 # ОБРАБОТЧИКИ ДОБАВЛЕНИЯ (/add)
 
+VEHICLES_PER_PAGE = 8
+
+
+def vehicle_selection_keyboard(vehicles: list[dict], nonce: str, page: int):
+    builder = InlineKeyboardBuilder()
+    start = page * VEHICLES_PER_PAGE
+    for index, vehicle in enumerate(vehicles[start:start + VEHICLES_PER_PAGE], start):
+        builder.row(types.InlineKeyboardButton(
+            text=vehicle["name"], callback_data=f"vehicle:{nonce}:{index}"
+        ))
+    navigation = []
+    if page > 0:
+        navigation.append(types.InlineKeyboardButton(
+            text="← Назад", callback_data=f"vehicles_page:{nonce}:{page - 1}"
+        ))
+    if start + VEHICLES_PER_PAGE < len(vehicles):
+        navigation.append(types.InlineKeyboardButton(
+            text="Далее →", callback_data=f"vehicles_page:{nonce}:{page + 1}"
+        ))
+    if navigation:
+        builder.row(*navigation)
+    builder.row(types.InlineKeyboardButton(
+        text="❌ Отмена", callback_data=f"vehicle_cancel:{nonce}:0"
+    ))
+    return builder.as_markup()
+
+
+def vehicle_selection_text(count: int, page: int) -> str:
+    pages = (count + VEHICLES_PER_PAGE - 1) // VEHICLES_PER_PAGE
+    return f"Найдено объектов: {count}. Выберите нужный объект.\nСтраница {page + 1} из {pages}."
+
+
+async def search_vehicle_options(message: types.Message, state: FSMContext, action: str):
+    search_msg = await message.answer("🔍 Ищу объекты...")
+    vehicles = await find_vehicles(await get_headers(state), (message.text or "").strip())
+    if not vehicles:
+        await search_msg.edit_text(
+            "❌ Объекты не найдены или поиск недоступен. Попробуйте снова /add или /delete. "
+            "Если объект существует, попробуйте войти заново: /login"
+        )
+        await state.set_state(AuthStates.authenticated)
+        return
+    if len(vehicles) == 1:
+        await show_vehicle_notifications(search_msg, state, action, vehicles[0])
+        return
+    nonce = secrets.token_hex(4)
+    await state.update_data(vehicle_selection={
+        "nonce": nonce, "action": action, "vehicles": vehicles,
+        "message_id": search_msg.message_id,
+    })
+    await state.set_state(AuthStates.choose_vehicle)
+    await search_msg.edit_text(
+        vehicle_selection_text(len(vehicles), 0),
+        reply_markup=vehicle_selection_keyboard(vehicles, nonce, 0),
+    )
+
+
+async def show_vehicle_notifications(message, state, action, vehicle):
+    if action == "add":
+        await show_add_notifications(message, state, vehicle["vehicleId"], vehicle["name"])
+    else:
+        await show_delete_notifications(message, state, vehicle["vehicleId"], vehicle["name"])
+
+
+@dp.callback_query(F.data.startswith(("vehicle:", "vehicles_page:", "vehicle_cancel:")))
+async def select_vehicle(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    selection = data.get("vehicle_selection") or {}
+    try:
+        action, nonce, raw_index = callback.data.split(":")
+        index = int(raw_index)
+    except (ValueError, AttributeError):
+        await callback.answer("Некорректный выбор объекта.", show_alert=True)
+        return
+    if (
+        await state.get_state() != AuthStates.choose_vehicle.state
+        or not data.get("token")
+        or nonce != selection.get("nonce")
+        or not callback.message
+        or callback.message.message_id != selection.get("message_id")
+    ):
+        await callback.answer("Выбор устарел. Начните снова: /add или /delete.", show_alert=True)
+        return
+    vehicles = selection["vehicles"]
+    if action == "vehicles_page":
+        if not 0 <= index < (len(vehicles) + VEHICLES_PER_PAGE - 1) // VEHICLES_PER_PAGE:
+            await callback.answer("Страница недоступна.", show_alert=True)
+            return
+        await callback.answer()
+        await callback.message.edit_text(
+            vehicle_selection_text(len(vehicles), index),
+            reply_markup=vehicle_selection_keyboard(vehicles, nonce, index),
+        )
+        return
+    if action == "vehicle_cancel":
+        await state.update_data(vehicle_selection=None)
+        await state.set_state(AuthStates.authenticated)
+        await callback.answer()
+        await callback.message.edit_text("❌ Действие отменено. Используйте /add или /delete.")
+        return
+    if not 0 <= index < len(vehicles):
+        await callback.answer("Объект недоступен.", show_alert=True)
+        return
+    await state.update_data(vehicle_selection=None)
+    await state.set_state(AuthStates.authenticated)
+    await callback.answer()
+    await callback.message.edit_text("🔍 Проверяю уведомления выбранного объекта...")
+    await show_vehicle_notifications(callback.message, state, selection["action"], vehicles[index])
+
+
 @dp.message(AuthStates.authenticated, Command("add"), F.chat.type == "private")
 async def start_add_process(message: types.Message, state: FSMContext):
     await message.answer("Введите авто, которое нужно ДОБАВИТЬ в уведомление:")
@@ -242,25 +360,21 @@ async def start_add_process(message: types.Message, state: FSMContext):
 
 @dp.message(AuthStates.wait_vehicle_add)
 async def process_add_search(message: types.Message, state: FSMContext):
-    headers = await get_headers(state)
-    search_msg = await message.answer("🔍 Проверяю доступные уведомления...")
-    
-    v_id, v_name = await find_vehicle(headers, message.text)
-    if not v_id:
-        await search_msg.edit_text("❌ Не найдено. Если вы уверенны что объект существует,\nпопробуйте войти заново:\n/login")
-        await state.set_state(AuthStates.authenticated) # Возвращаем в меню
-        return
+    await search_vehicle_options(message, state, "add")
 
+
+async def show_add_notifications(message: types.Message, state: FSMContext, v_id: int, v_name: str):
     await state.update_data(current_v_name=v_name)
+    headers = await get_headers(state)
     notifs = await find_notifs_for_add(headers, v_id)
     
     if notifs == "timeout":
-        await search_msg.edit_text("⏳ Сервер ГЛОНАСС отвечает слишком медленно. Попробуйте еще раз через минуту.")
+        await message.edit_text("⏳ Сервер ГЛОНАСС отвечает слишком медленно. Попробуйте еще раз через минуту.")
         await state.set_state(AuthStates.authenticated)
         return
     
     if not notifs:
-        await search_msg.edit_text(f"🚘 <b>{v_name}</b> уже добавлен во все возможные уведомления.", parse_mode="HTML")
+        await message.edit_text(f"🚘 <b>{html.escape(v_name)}</b> уже добавлен во все возможные уведомления.", parse_mode="HTML")
         await state.set_state(AuthStates.authenticated) # Возвращаем в меню
         return
 
@@ -271,8 +385,7 @@ async def process_add_search(message: types.Message, state: FSMContext):
             callback_data=f"preadd_{n['id']}_{v_id}")
         )
     
-    await search_msg.delete()
-    await message.answer(f"Выберите уведомление для <b>{v_name}</b>:", 
+    await message.edit_text(f"Выберите уведомление для <b>{html.escape(v_name)}</b>:",
                          reply_markup=builder.as_markup(), parse_mode="HTML")
     await state.set_state(AuthStates.confirm_add)
     
@@ -393,31 +506,27 @@ async def start_delete_process(message: types.Message, state: FSMContext):
 # cрабатывает только если мы ждем номер для удаления
 @dp.message(AuthStates.wait_vehicle_del)
 async def process_delete_search(message: types.Message, state: FSMContext):
-    headers = await get_headers(state)
-    search_msg = await message.answer("🔍 Ищу машину...")
-    
-    v_id, v_name = await find_vehicle(headers, message.text)
-    if not v_id:
-        await search_msg.edit_text("❌ Не найдено.\nЕсли вы уверенны что объект существует, попробуйте войти заново:\n/login")
-        await state.set_state(AuthStates.authenticated)
-        return
+    await search_vehicle_options(message, state, "delete")
 
+
+async def show_delete_notifications(message: types.Message, state: FSMContext, v_id: int, v_name: str):
     await state.update_data(current_v_name=v_name)
     # Ищем уведомления, в которых есть эта машина
+    headers = await get_headers(state)
     notifications = await find_notification_with_car(headers, v_id)
     
     if notifications == "timeout":
-        await search_msg.edit_text("⏳ Сервер ГЛОНАСС отвечает слишком медленно. Попробуйте еще раз через минуту.")
+        await message.edit_text("⏳ Сервер ГЛОНАСС отвечает слишком медленно. Попробуйте еще раз через минуту.")
         await state.set_state(AuthStates.authenticated)
         return
     
     if not notifications:
-        await search_msg.edit_text(f"🚘 <b>{v_name}</b> найден, но не числится в уведомлениях", parse_mode="HTML")
+        await message.edit_text(f"🚘 <b>{html.escape(v_name)}</b> найден, но не числится в уведомлениях", parse_mode="HTML")
         await state.set_state(AuthStates.authenticated)
         return
 
     # Формируем ответ с кнопками
-    response_text = f"📍 <b>{v_name}</b> найден в следующих уведомлениях:\n"
+    response_text = f"📍 <b>{html.escape(v_name)}</b> найден в следующих уведомлениях:\n"
     builder = InlineKeyboardBuilder()
     
     for notif in notifications:
@@ -428,8 +537,7 @@ async def process_delete_search(message: types.Message, state: FSMContext):
             callback_data=f"del_{notif['id']}_{v_id}")
         )
     
-    await search_msg.delete()
-    await message.answer(response_text, reply_markup=builder.as_markup(), parse_mode="HTML")
+    await message.edit_text(response_text, reply_markup=builder.as_markup(), parse_mode="HTML")
     await state.set_state(AuthStates.authenticated)
 
 @dp.callback_query(F.data.startswith("del_"))
